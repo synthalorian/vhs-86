@@ -20,7 +20,7 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
 };
 use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::io::{self, stdout};
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
@@ -109,6 +109,7 @@ struct App {
     config_rx: Option<mpsc::Receiver<()>>,
     config_last_modified: Option<SystemTime>,
     should_quit: bool,
+    pending_overwrites: VecDeque<(PathBuf, PathBuf, Operation)>,
 }
 
 impl App {
@@ -155,6 +156,7 @@ impl App {
             config_rx,
             config_last_modified: None,
             should_quit: false,
+            pending_overwrites: VecDeque::new(),
         };
         app.clamp_selection();
         app
@@ -474,14 +476,34 @@ impl App {
 
         match &mut self.mode {
             Mode::Confirm(action) => {
-                if key == KeyCodeChar::Char("y".to_string())
-                    || key == KeyCodeChar::Char("Y".to_string())
-                    || key == KeyCodeChar::Enter
-                {
+                let plain = !modifiers.contains(KeyModifiers::CONTROL)
+                    && !modifiers.contains(KeyModifiers::ALT);
+                let is_confirm = plain
+                    && (matches!(code, KeyCode::Char('y' | 'Y'))
+                        || config::key_matches(&self.config.keys.confirm, &key));
+                let is_cancel = code == KeyCode::Esc
+                    || (plain
+                        && (matches!(code, KeyCode::Char('n' | 'N'))
+                            || key == KeyCodeChar::Enter
+                            || config::key_matches(&self.config.keys.cancel, &key)));
+                if is_confirm {
+                    let is_overwrite = matches!(action, ConfirmAction::Overwrite(..));
                     let action = action.clone();
                     self.execute_confirm(action);
+                    if is_overwrite
+                        && let Some((src, dst, op)) = self.pending_overwrites.pop_front()
+                    {
+                        self.mode = Mode::Confirm(ConfirmAction::Overwrite(src, dst, op));
+                    } else {
+                        if is_overwrite {
+                            self.clipboard.clear();
+                        }
+                        self.mode = Mode::Normal;
+                    }
+                } else if is_cancel {
+                    self.pending_overwrites.clear();
+                    self.mode = Mode::Normal;
                 }
-                self.mode = Mode::Normal;
             }
             Mode::Rename(old) => match code {
                 KeyCode::Esc => self.mode = Mode::Normal,
@@ -928,26 +950,41 @@ impl App {
             return;
         }
 
+        self.pending_overwrites.clear();
         let mut overwritten = Vec::new();
+        let mut skipped_same_path = 0usize;
         let clipboard: Vec<(PathBuf, Operation)> = self.clipboard.clone();
         for (src, op) in &clipboard {
-            let name = src
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
+            let Some(name) = src.file_name().map(|n| n.to_string_lossy().to_string()) else {
+                continue;
+            };
             let dst = self.current_dir.join(&name);
-            if dst.exists() {
+            let same_path = match (src.canonicalize(), dst.canonicalize()) {
+                (Ok(a), Ok(b)) => a == b,
+                _ => src == &dst,
+            };
+            if same_path {
+                skipped_same_path += 1;
+            } else if std::fs::symlink_metadata(&dst).is_ok() {
                 overwritten.push((src.clone(), dst, op.clone()));
             } else {
                 self.execute_paste(src, &dst, op.clone());
             }
         }
 
-        if !overwritten.is_empty() {
-            let (src, dst, op) = overwritten.into_iter().next().unwrap();
+        if let Some((src, dst, op)) = overwritten.first().cloned() {
+            self.pending_overwrites
+                .extend(overwritten.into_iter().skip(1));
             self.mode = Mode::Confirm(ConfirmAction::Overwrite(src, dst, op));
         } else {
             self.clipboard.clear();
+            self.mode = Mode::Normal;
+            if skipped_same_path > 0 {
+                self.set_status(format!(
+                    "Skipped {} item(s): source and destination are the same",
+                    skipped_same_path
+                ));
+            }
         }
     }
 
@@ -1301,6 +1338,13 @@ impl App {
                 self.refresh();
             }
             ConfirmAction::Overwrite(src, dst, op) => {
+                let dst_is_dir = std::fs::symlink_metadata(&dst)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false);
+                if !dst_is_dir && let Err(e) = std::fs::remove_file(&dst) {
+                    self.set_status(files::format_err(e));
+                    return;
+                }
                 self.execute_paste(&src, &dst, op);
             }
         }
@@ -1899,6 +1943,7 @@ mod tests {
             config_rx: None,
             config_last_modified: None,
             should_quit: false,
+            pending_overwrites: VecDeque::new(),
         }
     }
 
@@ -1969,6 +2014,141 @@ mod tests {
             result.is_err(),
             "input errors must propagate to restore terminal"
         );
+    }
+
+    #[test]
+    fn paste_onto_itself_never_truncates_or_prompts_overwrite() {
+        let tmp = TempDir::new().unwrap();
+        let file = tmp.path().join("a.txt");
+        fs::write(&file, b"important contents").unwrap();
+        let mut app = test_app(tmp.path());
+
+        app.clipboard = vec![(file.clone(), Operation::Copy)];
+        app.perform_paste();
+        assert!(
+            matches!(app.mode, Mode::Normal),
+            "pasting onto the same path must not prompt to overwrite itself"
+        );
+        app.handle_key(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert_eq!(fs::read(&file).unwrap(), b"important contents");
+        assert!(app.clipboard.is_empty());
+    }
+
+    #[test]
+    fn paste_prompts_for_every_conflict_and_clears_clipboard_afterwards() {
+        let root = TempDir::new().unwrap();
+        let src_dir = root.path().join("src");
+        let dst_dir = root.path().join("dst");
+        fs::create_dir(&src_dir).unwrap();
+        fs::create_dir(&dst_dir).unwrap();
+
+        fs::write(src_dir.join("a.txt"), b"new_a").unwrap();
+        fs::write(src_dir.join("b.txt"), b"new_b").unwrap();
+        fs::write(src_dir.join("c.txt"), b"new_c").unwrap();
+        fs::write(dst_dir.join("a.txt"), b"old_a").unwrap();
+        fs::write(dst_dir.join("b.txt"), b"old_b").unwrap();
+
+        let mut app = test_app(&dst_dir);
+        app.clipboard = vec![
+            (src_dir.join("a.txt"), Operation::Copy),
+            (src_dir.join("b.txt"), Operation::Copy),
+            (src_dir.join("c.txt"), Operation::Copy),
+        ];
+        app.perform_paste();
+
+        assert_eq!(fs::read(dst_dir.join("c.txt")).unwrap(), b"new_c");
+        let mut prompts = 0;
+        for _ in 0..5 {
+            if matches!(app.mode, Mode::Confirm(_)) {
+                prompts += 1;
+                app.handle_key(KeyCode::Char('y'), KeyModifiers::NONE);
+            }
+        }
+        assert_eq!(prompts, 2, "every conflicting item must be prompted");
+        assert_eq!(fs::read(dst_dir.join("a.txt")).unwrap(), b"new_a");
+        assert_eq!(fs::read(dst_dir.join("b.txt")).unwrap(), b"new_b");
+        assert!(
+            app.clipboard.is_empty(),
+            "clipboard must clear after paste finishes"
+        );
+        assert!(matches!(app.mode, Mode::Normal));
+
+        fs::write(dst_dir.join("a.txt"), b"edited later").unwrap();
+        app.perform_paste();
+        assert_eq!(fs::read(dst_dir.join("a.txt")).unwrap(), b"edited later");
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[test]
+    fn confirm_prompts_require_explicit_confirm_and_ignore_unrelated_keys() {
+        let tmp = TempDir::new().unwrap();
+        let victim = tmp.path().join("victim.txt");
+        fs::write(&victim, b"do not lose").unwrap();
+        let mut app = test_app(tmp.path());
+
+        app.perform_delete();
+        assert!(matches!(app.mode, Mode::Confirm(_)));
+        app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
+        assert!(
+            matches!(app.mode, Mode::Confirm(_)),
+            "unrelated keys should not dismiss a confirmation prompt"
+        );
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(
+            victim.exists(),
+            "Enter on a [y/N] prompt must not confirm deletion"
+        );
+        assert!(matches!(app.mode, Mode::Normal));
+
+        app.perform_delete();
+        app.handle_key(KeyCode::Char('n'), KeyModifiers::NONE);
+        assert!(victim.exists());
+        assert!(matches!(app.mode, Mode::Normal));
+
+        app.config.keys.confirm = Some("o".to_string());
+        app.perform_delete();
+        app.handle_key(KeyCode::Char('o'), KeyModifiers::NONE);
+        assert!(
+            !victim.exists(),
+            "configured confirm binding must confirm the action"
+        );
+        assert!(matches!(app.mode, Mode::Normal));
+
+        fs::write(&victim, b"still here").unwrap();
+        app.config.keys.cancel = Some("x".to_string());
+        app.perform_delete();
+        app.handle_key(KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(victim.exists());
+        assert!(matches!(app.mode, Mode::Normal));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn paste_to_broken_symlink_prompts_and_does_not_write_through() {
+        use std::os::unix::fs::symlink;
+
+        let root = TempDir::new().unwrap();
+        let src_dir = root.path().join("src");
+        let dst_dir = root.path().join("dst");
+        fs::create_dir(&src_dir).unwrap();
+        fs::create_dir(&dst_dir).unwrap();
+        let missing_target = dst_dir.join("missing_target.txt");
+        symlink(&missing_target, dst_dir.join("link.txt")).unwrap();
+        let src_file = src_dir.join("link.txt");
+        fs::write(&src_file, b"payload").unwrap();
+
+        let mut app = test_app(&dst_dir);
+        app.clipboard = vec![(src_file, Operation::Copy)];
+        app.perform_paste();
+        assert!(
+            matches!(app.mode, Mode::Confirm(_)),
+            "broken symlink destination must be treated as existing"
+        );
+        app.handle_key(KeyCode::Char('y'), KeyModifiers::NONE);
+        assert!(!missing_target.exists());
+        let meta = fs::symlink_metadata(dst_dir.join("link.txt")).unwrap();
+        assert!(meta.is_file() && !meta.is_symlink());
+        assert_eq!(fs::read(dst_dir.join("link.txt")).unwrap(), b"payload");
     }
 
     #[test]
