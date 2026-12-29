@@ -406,7 +406,7 @@ pub fn format_err(e: io::Error) -> String {
 
 /// Validate that a filename doesn't contain path separators or empty strings.
 pub fn valid_name(name: &str) -> bool {
-    !name.is_empty() && !name.contains('/') && !name.contains('\0')
+    !name.is_empty() && !name.contains('/') && !name.contains('\\') && !name.contains('\0')
 }
 
 #[cfg(test)]
@@ -815,6 +815,8 @@ mod tests {
     fn valid_name_rejects_bad_names() {
         assert!(!valid_name(""));
         assert!(!valid_name("a/b"));
+        assert!(!valid_name(r"a\b"));
+        assert!(!valid_name(r"..\outside"));
         assert!(!valid_name("a\0b"));
         assert!(valid_name("normal file.txt"));
     }
