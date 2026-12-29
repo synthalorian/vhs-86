@@ -313,8 +313,51 @@ pub fn open_item(path: &Path) -> io::Result<()> {
 pub fn batch_rename(dir: &Path, items: &[(String, String)]) -> io::Result<(usize, usize)> {
     let mut success = 0;
     let mut failed = 0;
-    for (old_name, new_name) in items {
-        if rename_item(dir, old_name, new_name).is_err() {
+    let mut pending = items.to_vec();
+    let mut staged = Vec::new();
+    let mut temp_index = 0u64;
+
+    while !pending.is_empty() {
+        let ready = pending
+            .iter()
+            .enumerate()
+            .find_map(|(index, (_, new_name))| {
+                let destination_is_source =
+                    pending
+                        .iter()
+                        .enumerate()
+                        .any(|(source_index, (old_name, _))| {
+                            source_index != index && old_name == new_name
+                        });
+                (!destination_is_source).then_some(index)
+            });
+
+        if let Some(index) = ready {
+            let (old_name, new_name) = pending.remove(index);
+            if rename_item(dir, &old_name, &new_name).is_err() {
+                failed += 1;
+            } else {
+                success += 1;
+            }
+        } else {
+            let (old_name, new_name) = pending.remove(0);
+            let temp_name = loop {
+                let name = format!(".vhs-86-rename-{}-{}", std::process::id(), temp_index);
+                temp_index += 1;
+                if !dir.join(&name).exists() {
+                    break name;
+                }
+            };
+            if rename_item(dir, &old_name, &temp_name).is_err() {
+                failed += 1;
+            } else {
+                staged.push((temp_name, new_name));
+            }
+        }
+    }
+
+    for (temp_name, new_name) in staged {
+        if rename_item(dir, &temp_name, &new_name).is_err() {
             failed += 1;
         } else {
             success += 1;
@@ -690,6 +733,39 @@ mod tests {
         assert_eq!(failed, 1);
         assert!(tmp.path().join("a_renamed.txt").exists());
         assert!(tmp.path().join("b_renamed.txt").exists());
+    }
+
+    #[test]
+    fn batch_rename_preserves_contents_when_destinations_are_sources() {
+        let tmp = TempDir::new().unwrap();
+        write_file(tmp.path(), "a.txt", b"from a");
+        write_file(tmp.path(), "b.txt", b"from b");
+        let items = vec![
+            ("a.txt".to_string(), "b.txt".to_string()),
+            ("b.txt".to_string(), "c.txt".to_string()),
+        ];
+
+        let result = batch_rename(tmp.path(), &items).unwrap();
+        assert_eq!(result, (2, 0));
+        assert!(!tmp.path().join("a.txt").exists());
+        assert_eq!(fs::read(tmp.path().join("b.txt")).unwrap(), b"from a");
+        assert_eq!(fs::read(tmp.path().join("c.txt")).unwrap(), b"from b");
+    }
+
+    #[test]
+    fn batch_rename_handles_name_swaps() {
+        let tmp = TempDir::new().unwrap();
+        write_file(tmp.path(), "a.txt", b"from a");
+        write_file(tmp.path(), "b.txt", b"from b");
+        let items = vec![
+            ("a.txt".to_string(), "b.txt".to_string()),
+            ("b.txt".to_string(), "a.txt".to_string()),
+        ];
+
+        let result = batch_rename(tmp.path(), &items).unwrap();
+        assert_eq!(result, (2, 0));
+        assert_eq!(fs::read(tmp.path().join("a.txt")).unwrap(), b"from b");
+        assert_eq!(fs::read(tmp.path().join("b.txt")).unwrap(), b"from a");
     }
 
     #[test]
