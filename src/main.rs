@@ -911,12 +911,19 @@ impl App {
         }
     }
 
-    fn perform_batch_operation(&mut self, op: Operation) {
-        let indices: Vec<usize> = if self.selected_indices.is_empty() {
+    fn selected_indices_in_order(&self) -> Vec<usize> {
+        let mut indices: Vec<usize> = if self.selected_indices.is_empty() {
             vec![self.selected]
         } else {
             self.selected_indices.iter().copied().collect()
         };
+        indices.sort_unstable();
+        indices.dedup();
+        indices
+    }
+
+    fn perform_batch_operation(&mut self, op: Operation) {
+        let indices = self.selected_indices_in_order();
 
         let mut items = Vec::new();
         for idx in indices {
@@ -989,11 +996,7 @@ impl App {
     }
 
     fn perform_delete(&mut self) {
-        let indices: Vec<usize> = if self.selected_indices.is_empty() {
-            vec![self.selected]
-        } else {
-            self.selected_indices.iter().copied().collect()
-        };
+        let indices = self.selected_indices_in_order();
 
         let paths: Vec<PathBuf> = indices
             .iter()
@@ -1017,7 +1020,10 @@ impl App {
     }
 
     fn perform_batch_rename(&mut self, pattern: &str) {
-        let indices: Vec<usize> = self.selected_indices.iter().copied().collect();
+        let mut indices: Vec<usize> = self.selected_indices.iter().copied().collect();
+        indices.sort_unstable();
+        indices.dedup();
+        indices.retain(|&idx| idx < self.files.len());
         if indices.is_empty() {
             self.set_status("No items selected".to_string());
             return;
@@ -1029,7 +1035,7 @@ impl App {
         let mut renames = Vec::with_capacity(count);
         for (idx, new_name) in indices.iter().zip(new_names) {
             if let Some((old_name, _)) = self.files.get(*idx) {
-                if !files::valid_name(&new_name) {
+                if !is_valid_item_name(&new_name) {
                     self.set_status(format!("Invalid name generated: {}", new_name));
                     return;
                 }
@@ -1050,15 +1056,7 @@ impl App {
     }
 
     fn get_selected_paths(&self) -> Vec<PathBuf> {
-        let indices: Vec<usize> = if self.selected_indices.is_empty() {
-            if self.selected < self.files.len() {
-                vec![self.selected]
-            } else {
-                vec![]
-            }
-        } else {
-            self.selected_indices.iter().copied().collect()
-        };
+        let indices = self.selected_indices_in_order();
         indices
             .iter()
             .filter_map(|&idx| {
@@ -1070,12 +1068,16 @@ impl App {
     }
 
     fn execute_command(&mut self, cmd: &str) {
-        let parts: Vec<&str> = cmd.split_whitespace().collect();
-        if parts.is_empty() {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
             return;
         }
+        let verb_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
+        let verb = &trimmed[..verb_end];
+        let rest = trimmed[verb_end..].trim_start();
+        let parts: Vec<&str> = trimmed.split_whitespace().collect();
 
-        match parts[0] {
+        match verb {
             "quit" | "q" => self.should_quit = true,
             "reload" | "r" => {
                 self.refresh();
@@ -1111,12 +1113,12 @@ impl App {
                 self.set_status("Selection and clipboard cleared".to_string());
             }
             "mkdir" => {
-                if parts.len() < 2 {
+                if parts.len() != 2 {
                     self.set_status("Usage: :mkdir <name>".to_string());
                     return;
                 }
                 let name = parts[1];
-                if !files::valid_name(name) {
+                if !is_valid_item_name(name) {
                     self.set_status("Invalid directory name".to_string());
                     return;
                 }
@@ -1130,12 +1132,12 @@ impl App {
                 }
             }
             "touch" => {
-                if parts.len() < 2 {
+                if parts.len() != 2 {
                     self.set_status("Usage: :touch <name>".to_string());
                     return;
                 }
                 let name = parts[1];
-                if !files::valid_name(name) {
+                if !is_valid_item_name(name) {
                     self.set_status("Invalid file name".to_string());
                     return;
                 }
@@ -1183,27 +1185,38 @@ impl App {
                     return;
                 }
                 let ext = parts[1].trim_start_matches('.');
+                if ext.is_empty() {
+                    self.filter_ext = None;
+                    self.refresh();
+                    self.set_status("Filter cleared".to_string());
+                    return;
+                }
                 self.filter_ext = Some(ext.to_string());
                 self.refresh();
                 self.set_status(format!("Filtered by: .{}", ext));
             }
             "batchrename" | "br" => {
-                if parts.len() < 2 {
+                if rest.is_empty() {
                     self.set_status("Usage: :batchrename <pattern>".to_string());
                     return;
                 }
-                let pattern = parts[1];
+                let pattern = rest;
                 if self.selected_indices.is_empty() && self.selected < self.files.len() {
                     self.selected_indices.insert(self.selected);
                 }
                 self.perform_batch_rename(pattern);
             }
             "zip" => {
-                if parts.len() < 2 {
+                if parts.len() != 2 {
                     self.set_status("Usage: :zip <name>".to_string());
                     return;
                 }
-                let name = format!("{}.zip", parts[1].trim_end_matches(".zip"));
+                let stem = parts[1].strip_suffix(".zip").unwrap_or(parts[1]);
+                if !is_valid_item_name(stem) {
+                    self.set_status("Invalid archive name".to_string());
+                    return;
+                }
+                let name = format!("{}.zip", stem);
                 let paths = self.get_selected_paths();
                 if paths.is_empty() {
                     self.set_status("No items selected".to_string());
@@ -1219,11 +1232,16 @@ impl App {
                 }
             }
             "tar" => {
-                if parts.len() < 2 {
+                if parts.len() != 2 {
                     self.set_status("Usage: :tar <name>".to_string());
                     return;
                 }
-                let name = format!("{}.tar.gz", parts[1].trim_end_matches(".tar.gz"));
+                let stem = parts[1].strip_suffix(".tar.gz").unwrap_or(parts[1]);
+                if !is_valid_item_name(stem) {
+                    self.set_status("Invalid archive name".to_string());
+                    return;
+                }
+                let name = format!("{}.tar.gz", stem);
                 let paths = self.get_selected_paths();
                 if paths.is_empty() {
                     self.set_status("No items selected".to_string());
@@ -1244,9 +1262,12 @@ impl App {
                         self.set_status("Selected file is not an archive".to_string());
                         return;
                     }
-                    let output_dir = self
-                        .current_dir
-                        .join(path.file_stem().unwrap_or(path.as_os_str()));
+                    let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+                    if !is_valid_item_name(stem) {
+                        self.set_status("Invalid archive name".to_string());
+                        return;
+                    }
+                    let output_dir = self.current_dir.join(stem);
                     match files::extract_archive(&path, &output_dir) {
                         Ok(()) => {
                             self.set_status(format!("Extracted to: {}", output_dir.display()));
@@ -1262,8 +1283,7 @@ impl App {
                 self.open_fuzzy_finder();
             }
             "shell" | "sh" => {
-                let cmd = parts[1..].join(" ");
-                self.run_shell_command(&cmd);
+                self.run_shell_command(rest);
             }
             "bookmark" | "bm" => {
                 self.bookmark_selected = 0;
@@ -1273,7 +1293,7 @@ impl App {
                 self.add_bookmark();
             }
             _ => {
-                self.set_status(format!("Unknown command: {}", parts[0]));
+                self.set_status(format!("Unknown command: {}", verb));
             }
         }
     }
@@ -1296,8 +1316,12 @@ impl App {
         if new == old {
             return;
         }
-        if !files::valid_name(new) {
+        if !is_valid_item_name(new) {
             self.set_status("Invalid name".to_string());
+            return;
+        }
+        if std::fs::symlink_metadata(self.current_dir.join(new)).is_ok() {
+            self.set_status(format!("Destination already exists: {}", new));
             return;
         }
         if let Err(e) = files::rename_item(&self.current_dir, old, new) {
@@ -1305,6 +1329,9 @@ impl App {
         } else {
             self.set_status(format!("Renamed '{}' -> '{}'", old, new));
             self.refresh();
+            if let Some(pos) = self.files.iter().position(|(n, _)| n == new) {
+                self.selected = pos;
+            }
         }
     }
 
@@ -1777,6 +1804,10 @@ impl App {
     }
 }
 
+fn is_valid_item_name(name: &str) -> bool {
+    files::valid_name(name) && name != "." && name != ".."
+}
+
 /// Compute a centered rectangle with the given percent width/height.
 fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
     let popup_layout = Layout::default()
@@ -2149,6 +2180,184 @@ mod tests {
         let meta = fs::symlink_metadata(dst_dir.join("link.txt")).unwrap();
         assert!(meta.is_file() && !meta.is_symlink());
         assert_eq!(fs::read(dst_dir.join("link.txt")).unwrap(), b"payload");
+    }
+
+    fn status_text(app: &App) -> &str {
+        app.status_message
+            .as_ref()
+            .map(|(s, _)| s.as_str())
+            .unwrap_or("")
+    }
+
+    #[test]
+    fn rename_does_not_overwrite_existing_destination() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("old.txt"), b"old data").unwrap();
+        fs::write(tmp.path().join("existing.txt"), b"existing data").unwrap();
+        let mut app = test_app(tmp.path());
+
+        app.perform_rename("old.txt", "existing.txt");
+        assert_eq!(
+            fs::read(tmp.path().join("existing.txt")).unwrap(),
+            b"existing data"
+        );
+        assert_eq!(fs::read(tmp.path().join("old.txt")).unwrap(), b"old data");
+    }
+
+    #[test]
+    fn rename_rejects_dot_and_dotdot_names() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("old.txt"), b"old data").unwrap();
+        let mut app = test_app(tmp.path());
+
+        app.perform_rename("old.txt", "..");
+        assert_eq!(status_text(&app), "Invalid name");
+        app.perform_rename("old.txt", ".");
+        assert_eq!(status_text(&app), "Invalid name");
+        assert!(tmp.path().join("old.txt").exists());
+    }
+
+    #[test]
+    fn batch_rename_assigns_numbers_in_display_order() {
+        let root = TempDir::new().unwrap();
+        for round in 0..10 {
+            let dir = root.path().join(format!("round{}", round));
+            fs::create_dir(&dir).unwrap();
+            fs::write(dir.join("a.txt"), b"A").unwrap();
+            fs::write(dir.join("b.txt"), b"B").unwrap();
+            fs::write(dir.join("c.txt"), b"C").unwrap();
+
+            let mut app = test_app(&dir);
+            for idx in [2usize, 0, 1] {
+                app.selected_indices.insert(idx);
+            }
+            app.perform_batch_rename("item_{}.txt");
+            assert_eq!(fs::read(dir.join("item_1.txt")).unwrap(), b"A");
+            assert_eq!(fs::read(dir.join("item_2.txt")).unwrap(), b"B");
+            assert_eq!(fs::read(dir.join("item_3.txt")).unwrap(), b"C");
+        }
+    }
+
+    #[test]
+    fn mkdir_and_touch_reject_extra_args_and_dot_names() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(tmp.path());
+
+        app.execute_command("mkdir one two");
+        assert!(!tmp.path().join("one").exists());
+        assert!(!tmp.path().join("one two").exists());
+        assert!(status_text(&app).starts_with("Usage:"));
+
+        app.execute_command("touch first.txt extra");
+        assert!(!tmp.path().join("first.txt").exists());
+        assert!(status_text(&app).starts_with("Usage:"));
+
+        app.execute_command("mkdir ..");
+        assert!(!status_text(&app).starts_with("Created directory"));
+        app.execute_command("mkdir .");
+        assert!(!status_text(&app).starts_with("Created directory"));
+        app.execute_command("touch ..");
+        assert!(!status_text(&app).starts_with("Created file"));
+
+        app.execute_command("mkdir good");
+        assert!(tmp.path().join("good").is_dir());
+        app.execute_command("touch good.txt");
+        assert!(tmp.path().join("good.txt").is_file());
+    }
+
+    #[test]
+    fn archive_commands_reject_path_escapes_and_invalid_names() {
+        let root = TempDir::new().unwrap();
+        let inner = root.path().join("inner");
+        fs::create_dir(&inner).unwrap();
+        fs::write(inner.join("doc.txt"), b"hello").unwrap();
+        let mut app = test_app(&inner);
+
+        let abs_target = root.path().join("abs_archive");
+        for cmd in [
+            "zip ../escape".to_string(),
+            "zip .".to_string(),
+            "zip ..".to_string(),
+            "zip one two".to_string(),
+            format!("zip {}", abs_target.display()),
+            "tar ../escape_tar".to_string(),
+            "tar .".to_string(),
+        ] {
+            app.execute_command(&cmd);
+            assert!(
+                !status_text(&app).starts_with("Created archive"),
+                "command {:?} unexpectedly succeeded: {}",
+                cmd,
+                status_text(&app)
+            );
+        }
+
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        assert_eq!(fs::read_dir(&inner).unwrap().count(), 1);
+
+        app.execute_command("zip myarchive");
+        assert!(inner.join("myarchive.zip").is_file());
+        app.execute_command("tar myarchive");
+        assert!(inner.join("myarchive.tar.gz").is_file());
+    }
+
+    #[test]
+    fn extract_rejects_dotdot_archive_stem() {
+        let root = TempDir::new().unwrap();
+        let inner = root.path().join("inner");
+        let payload_dir = root.path().join("payload");
+        fs::create_dir(&inner).unwrap();
+        fs::create_dir(&payload_dir).unwrap();
+        let payload_file = payload_dir.join("secret_marker.txt");
+        fs::write(&payload_file, b"secret").unwrap();
+        let archive = inner.join("...zip");
+        files::create_zip_archive(&[payload_file], &archive).unwrap();
+
+        let mut app = test_app(&inner);
+        app.selected = app
+            .files
+            .iter()
+            .position(|(n, _)| n == "...zip")
+            .expect("archive listed");
+        app.execute_command("extract");
+        assert!(
+            !root.path().join("secret_marker.txt").exists(),
+            "archive stem '..' must not extract into the parent directory"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shell_command_preserves_internal_whitespace() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(tmp.path());
+        app.execute_command(r#"shell printf '%s' 'a   b'"#);
+        match &app.mode {
+            Mode::ShellOutput(out) => assert!(out.contains("a   b"), "got: {:?}", out),
+            other => panic!("expected shell output, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn batchrename_command_keeps_spaces_in_pattern() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("a.txt"), b"A").unwrap();
+        let mut app = test_app(tmp.path());
+        app.execute_command("batchrename my photo {}.txt");
+        assert_eq!(fs::read(tmp.path().join("my photo 1.txt")).unwrap(), b"A");
+    }
+
+    #[test]
+    fn filter_dot_argument_clears_filter_instead_of_empty_extension() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("a.txt"), b"A").unwrap();
+        let mut app = test_app(tmp.path());
+
+        app.execute_command("filter txt");
+        assert_eq!(app.filter_ext.as_deref(), Some("txt"));
+        app.execute_command("filter .");
+        assert_eq!(app.filter_ext, None);
+        assert_eq!(names(&app.files), vec!["a.txt"]);
     }
 
     #[test]
