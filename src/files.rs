@@ -141,7 +141,13 @@ pub fn extract_archive(archive_path: &Path, output_dir: &Path) -> io::Result<()>
                 zip::ZipArchive::new(BufReader::new(file)).map_err(io::Error::other)?;
             for i in 0..archive.len() {
                 let mut file = archive.by_index(i).map_err(io::Error::other)?;
-                let outpath = output_dir.join(file.name());
+                let Some(relative_path) = file.enclosed_name() else {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "Archive entry has an invalid path",
+                    ));
+                };
+                let outpath = output_dir.join(relative_path);
                 if file.name().ends_with('/') {
                     fs::create_dir_all(&outpath)?;
                 } else {
@@ -512,6 +518,23 @@ mod tests {
         let p = write_file(tmp.path(), "file.rar", b"nope");
         let err = extract_archive(&p, &tmp.path().join("out")).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[test]
+    fn zip_extract_rejects_parent_directory_entries() {
+        let tmp = TempDir::new().unwrap();
+        let zip_path = tmp.path().join("malicious.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        zip.start_file("../escape.txt", SimpleFileOptions::default())
+            .unwrap();
+        zip.write_all(b"blocked").unwrap();
+        zip.finish().unwrap();
+
+        let out_dir = tmp.path().join("out");
+        let err = extract_archive(&zip_path, &out_dir).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        assert!(!tmp.path().join("escape.txt").exists());
     }
 
     // --- copy / move / delete / rename ---
