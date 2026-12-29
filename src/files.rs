@@ -193,6 +193,14 @@ pub fn is_archive_file(path: &Path) -> bool {
 pub fn copy_item(src: &Path, dst: &Path) -> io::Result<()> {
     let meta = fs::metadata(src)?;
     if meta.is_dir() {
+        let source = src.canonicalize()?;
+        let destination = canonicalize_allow_missing(dst)?;
+        if destination.starts_with(&source) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Cannot copy a directory into itself",
+            ));
+        }
         copy_dir(src, dst)
     } else {
         if let Some(parent) = dst.parent() {
@@ -200,6 +208,36 @@ pub fn copy_item(src: &Path, dst: &Path) -> io::Result<()> {
         }
         fs::copy(src, dst)?;
         Ok(())
+    }
+}
+
+fn canonicalize_allow_missing(path: &Path) -> io::Result<PathBuf> {
+    let mut missing = Vec::new();
+    let mut current = path;
+    loop {
+        match current.canonicalize() {
+            Ok(mut canonical) => {
+                for component in missing.iter().rev() {
+                    canonical.push(component);
+                }
+                return Ok(canonical);
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let Some(name) = current.file_name() else {
+                    return Err(e);
+                };
+                missing.push(name.to_os_string());
+                let Some(parent) = current.parent() else {
+                    return Err(e);
+                };
+                current = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -563,6 +601,20 @@ mod tests {
         copy_item(&src, &dst).unwrap();
         assert_eq!(fs::read(dst.join("a.txt")).unwrap(), b"a");
         assert_eq!(fs::read(dst.join("sub/b.txt")).unwrap(), b"b");
+    }
+
+    #[test]
+    fn copy_item_rejects_destination_inside_source_directory() {
+        let tmp = TempDir::new().unwrap();
+        let src = tmp.path().join("dir");
+        fs::create_dir(&src).unwrap();
+        write_file(&src, "a.txt", b"a");
+        let dst = src.join("nested/copy");
+
+        let err = copy_item(&src, &dst).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+        assert!(!dst.exists());
+        assert_eq!(fs::read(src.join("a.txt")).unwrap(), b"a");
     }
 
     #[test]
