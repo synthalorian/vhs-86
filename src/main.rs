@@ -17,7 +17,7 @@ use ratatui::{
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 use ratatui_image::{StatefulImage, picker::Picker, protocol::StatefulProtocol};
 use std::collections::{HashSet, VecDeque};
@@ -110,6 +110,7 @@ struct App {
     config_last_modified: Option<SystemTime>,
     should_quit: bool,
     pending_overwrites: VecDeque<(PathBuf, PathBuf, Operation)>,
+    file_viewer_height: usize,
 }
 
 impl App {
@@ -157,6 +158,7 @@ impl App {
             config_last_modified: None,
             should_quit: false,
             pending_overwrites: VecDeque::new(),
+            file_viewer_height: 20,
         };
         app.clamp_selection();
         app
@@ -473,6 +475,8 @@ impl App {
 
     fn handle_key(&mut self, code: KeyCode, modifiers: KeyModifiers) {
         let key = KeyCodeChar::from(code);
+        let plain_text_key =
+            !modifiers.contains(KeyModifiers::CONTROL) && !modifiers.contains(KeyModifiers::ALT);
 
         match &mut self.mode {
             Mode::Confirm(action) => {
@@ -517,7 +521,7 @@ impl App {
                 KeyCode::Backspace => {
                     self.rename_input.pop();
                 }
-                KeyCode::Char(c) => self.rename_input.push(c),
+                KeyCode::Char(c) if plain_text_key => self.rename_input.push(c),
                 _ => {}
             },
             Mode::BatchRename => match code {
@@ -534,7 +538,7 @@ impl App {
                 KeyCode::Backspace => {
                     self.batch_rename_input.pop();
                 }
-                KeyCode::Char(c) => self.batch_rename_input.push(c),
+                KeyCode::Char(c) if plain_text_key => self.batch_rename_input.push(c),
                 _ => {}
             },
             Mode::Search => match code {
@@ -566,7 +570,7 @@ impl App {
                         self.search_selected -= 1;
                     }
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c) if plain_text_key => {
                     self.search_query.push(c);
                     self.update_search();
                 }
@@ -584,7 +588,7 @@ impl App {
                 KeyCode::Backspace => {
                     input.pop();
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c) if plain_text_key => {
                     input.push(c);
                 }
                 _ => {}
@@ -601,7 +605,7 @@ impl App {
                 KeyCode::Backspace => {
                     input.pop();
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c) if plain_text_key => {
                     input.push(c);
                 }
                 _ => {}
@@ -611,7 +615,7 @@ impl App {
                     self.mode = Mode::Normal;
                 }
                 KeyCode::Char('j') | KeyCode::Down => {
-                    self.shell_scroll += 1;
+                    self.shell_scroll = self.shell_scroll.saturating_add(1);
                 }
                 KeyCode::Char('k') | KeyCode::Up if self.shell_scroll > 0 => {
                     self.shell_scroll -= 1;
@@ -623,7 +627,10 @@ impl App {
                     self.mode = Mode::Normal;
                 }
                 KeyCode::Char('j') | KeyCode::Down => {
-                    self.file_viewer_scroll += 1;
+                    self.file_viewer_scroll = self
+                        .file_viewer_scroll
+                        .saturating_add(1)
+                        .min(self.file_viewer_content.len().saturating_sub(1));
                 }
                 KeyCode::Char('k') | KeyCode::Up => {
                     if self.file_viewer_scroll > 0 {
@@ -631,12 +638,15 @@ impl App {
                     }
                 }
                 KeyCode::Char('d') if modifiers.contains(KeyModifiers::CONTROL) => {
-                    self.file_viewer_scroll += self.list_height as usize;
-                }
-                KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    let half_page = (self.file_viewer_height / 2).max(1);
                     self.file_viewer_scroll = self
                         .file_viewer_scroll
-                        .saturating_sub(self.list_height as usize);
+                        .saturating_add(half_page)
+                        .min(self.file_viewer_content.len().saturating_sub(1));
+                }
+                KeyCode::Char('u') if modifiers.contains(KeyModifiers::CONTROL) => {
+                    let half_page = (self.file_viewer_height / 2).max(1);
+                    self.file_viewer_scroll = self.file_viewer_scroll.saturating_sub(half_page);
                 }
                 KeyCode::Char('g') if modifiers == KeyModifiers::NONE => {
                     self.file_viewer_scroll = 0;
@@ -657,7 +667,9 @@ impl App {
                         .and_then(|&idx| self.fuzzy_finder_paths.get(idx))
                         .cloned();
                     if let Some(path) = selected_path {
-                        if path.is_dir() {
+                        if std::fs::symlink_metadata(&path).is_err() {
+                            self.set_status(format!("Path no longer exists: {}", path.display()));
+                        } else if path.is_dir() {
                             self.current_dir = path;
                             self.refresh();
                             self.selected = 0;
@@ -666,9 +678,17 @@ impl App {
                                 path.file_name().map(|n| n.to_string_lossy().to_string());
                             self.current_dir = parent.to_path_buf();
                             self.refresh();
-                            if let Some(name) = file_name {
-                                self.selected =
-                                    self.files.iter().position(|(n, _)| n == &name).unwrap_or(0);
+                            if let Some(name) = &file_name
+                                && !self.files.iter().any(|(n, _)| n == name)
+                            {
+                                self.filter_ext = None;
+                                self.show_hidden = true;
+                                self.refresh();
+                            }
+                            if let Some(name) = &file_name
+                                && let Some(pos) = self.files.iter().position(|(n, _)| n == name)
+                            {
+                                self.selected = pos;
                             }
                         }
                     }
@@ -688,7 +708,7 @@ impl App {
                         self.fuzzy_finder_selected -= 1;
                     }
                 }
-                KeyCode::Char(c) => {
+                KeyCode::Char(c) if plain_text_key => {
                     query.push(c);
                     self.update_fuzzy_finder();
                 }
@@ -731,6 +751,14 @@ impl App {
                 return;
             }
             // Fall through for other keys
+        }
+
+        let ctrl_page_scroll = matches!(code, KeyCode::Char('d') | KeyCode::Char('u'))
+            && modifiers.contains(KeyModifiers::CONTROL);
+        if !ctrl_page_scroll
+            && (modifiers.contains(KeyModifiers::CONTROL) || modifiers.contains(KeyModifiers::ALT))
+        {
+            return;
         }
 
         // Quit
@@ -783,6 +811,11 @@ impl App {
         }
 
         // Vim-style gg / G
+        if config::key_matches(&cfg.keys.top, key) {
+            self.selected = 0;
+            self.g_pending = false;
+            return;
+        }
         if code == KeyCode::Char('g') && modifiers == KeyModifiers::NONE {
             self.g_pending = true;
             return;
@@ -894,6 +927,7 @@ impl App {
         {
             self.rename_input = name.clone();
             self.mode = Mode::Rename(name);
+            return;
         }
 
         // Batch rename with Shift+R
@@ -1486,7 +1520,21 @@ impl App {
                 .title(list_title)
                 .border_style(Style::default().fg(border_color)),
         );
-        f.render_widget(list, body_chunks[0]);
+        let search_target = match &self.mode {
+            Mode::Search if !self.search_query.is_empty() => {
+                self.search_matches.get(self.search_selected).copied()
+            }
+            _ => None,
+        };
+        let list_selection = search_target.or_else(|| {
+            if self.files.is_empty() {
+                None
+            } else {
+                Some(self.selected.min(self.files.len() - 1))
+            }
+        });
+        let mut list_state = ListState::default().with_selected(list_selection);
+        f.render_stateful_widget(list, body_chunks[0], &mut list_state);
 
         // Preview pane
         let preview_area = body_chunks[1];
@@ -1578,7 +1626,11 @@ impl App {
             ),
             Mode::ShellInput(input) => self.draw_input_box(f, "Shell Command", input),
             Mode::ShellOutput(output) => self.draw_shell_output(f, output),
-            Mode::FileViewer => self.draw_file_viewer(f),
+            Mode::FileViewer => {
+                let area = centered_rect(90, 85, f.area());
+                self.file_viewer_height = area.height.saturating_sub(2) as usize;
+                self.draw_file_viewer(f);
+            }
             Mode::FuzzyFinder(_) => self.draw_fuzzy_finder(f),
             Mode::Bookmarks => self.draw_bookmarks(f),
             Mode::Confirm(ConfirmAction::Delete(path)) => {
@@ -1666,10 +1718,13 @@ impl App {
         f.render_widget(Clear, area);
 
         let lines: Vec<&str> = output.lines().collect();
+        let view_height = area.height.saturating_sub(2) as usize;
+        let max_scroll = lines.len().saturating_sub(view_height);
+        let scroll = self.shell_scroll.min(max_scroll);
         let visible: Vec<String> = lines
             .iter()
-            .skip(self.shell_scroll)
-            .take(area.height.saturating_sub(2) as usize)
+            .skip(scroll)
+            .take(view_height)
             .map(|l| l.to_string())
             .collect();
 
@@ -1680,7 +1735,7 @@ impl App {
                 .title(format!(
                     "Shell Output ({} lines, scroll: {})",
                     lines.len(),
-                    self.shell_scroll
+                    scroll
                 ))
                 .border_style(Style::default().fg(Color::Green)),
         );
@@ -1691,11 +1746,14 @@ impl App {
         let area = centered_rect(90, 85, f.area());
         f.render_widget(Clear, area);
 
+        let view_height = area.height.saturating_sub(2) as usize;
+        let max_scroll = self.file_viewer_content.len().saturating_sub(view_height);
+        let scroll = self.file_viewer_scroll.min(max_scroll);
         let visible: Vec<ratatui::text::Line> = self
             .file_viewer_content
             .iter()
-            .skip(self.file_viewer_scroll)
-            .take(area.height.saturating_sub(2) as usize)
+            .skip(scroll)
+            .take(view_height)
             .map(|(text, style)| ratatui::text::Line::styled(text.clone(), *style))
             .collect();
 
@@ -1706,7 +1764,7 @@ impl App {
                     "{} ({} lines, scroll: {})",
                     self.file_viewer_title,
                     self.file_viewer_content.len(),
-                    self.file_viewer_scroll
+                    scroll
                 ))
                 .border_style(Style::default().fg(Color::Cyan)),
         );
@@ -1726,8 +1784,8 @@ impl App {
             .fuzzy_finder_matches
             .iter()
             .enumerate()
-            .map(|(i, &idx)| {
-                let path = &self.fuzzy_finder_paths[idx];
+            .filter_map(|(i, &idx)| {
+                let path = self.fuzzy_finder_paths.get(idx)?;
                 let display = path
                     .strip_prefix(&self.current_dir)
                     .unwrap_or(path)
@@ -1741,7 +1799,7 @@ impl App {
                 } else {
                     Style::default()
                 };
-                ListItem::new(display).style(style)
+                Some(ListItem::new(display).style(style))
             })
             .collect();
 
@@ -1755,7 +1813,10 @@ impl App {
                 ))
                 .border_style(Style::default().fg(Color::Yellow)),
         );
-        f.render_widget(list, area);
+        let selected = (self.fuzzy_finder_selected < self.fuzzy_finder_matches.len())
+            .then_some(self.fuzzy_finder_selected);
+        let mut state = ListState::default().with_selected(selected);
+        f.render_stateful_widget(list, area, &mut state);
     }
 
     fn draw_bookmarks(&self, f: &mut ratatui::Frame) {
@@ -1800,7 +1861,10 @@ impl App {
                 .title(format!("Bookmarks ({} saved)", self.config.bookmarks.len()))
                 .border_style(Style::default().fg(Color::Cyan)),
         );
-        f.render_widget(list, area);
+        let selected = (self.bookmark_selected < self.config.bookmarks.len())
+            .then_some(self.bookmark_selected);
+        let mut state = ListState::default().with_selected(selected);
+        f.render_stateful_widget(list, area, &mut state);
     }
 }
 
@@ -1975,6 +2039,7 @@ mod tests {
             config_last_modified: None,
             should_quit: false,
             pending_overwrites: VecDeque::new(),
+            file_viewer_height: 20,
         }
     }
 
@@ -2358,6 +2423,336 @@ mod tests {
         app.execute_command("filter .");
         assert_eq!(app.filter_ext, None);
         assert_eq!(names(&app.files), vec!["a.txt"]);
+    }
+
+    fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
+        let area = *buffer.area();
+        let mut out = String::new();
+        for y in area.top()..area.bottom() {
+            for x in area.left()..area.right() {
+                out.push_str(buffer[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    #[test]
+    fn file_list_scrolls_to_keep_selection_visible() {
+        use ratatui::backend::TestBackend;
+
+        let tmp = TempDir::new().unwrap();
+        for i in 0..60 {
+            fs::write(tmp.path().join(format!("file_{:02}.txt", i)), b"").unwrap();
+        }
+        let mut app = test_app(tmp.path());
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+
+        app.handle_key(KeyCode::Char('G'), KeyModifiers::NONE);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            text.contains("file_59.txt"),
+            "last file must be visible: {}",
+            text
+        );
+        assert!(!text.contains("file_00.txt"), "top file should scroll away");
+    }
+
+    #[test]
+    fn fuzzy_finder_list_scrolls_to_selected_match() {
+        use ratatui::backend::TestBackend;
+
+        let tmp = TempDir::new().unwrap();
+        for i in 0..50 {
+            fs::write(tmp.path().join(format!("fuzzy_{:02}.txt", i)), b"").unwrap();
+        }
+        let mut app = test_app(tmp.path());
+        app.open_fuzzy_finder();
+        app.mode = Mode::FuzzyFinder("fuzzy_".to_string());
+        app.update_fuzzy_finder();
+        assert_eq!(app.fuzzy_finder_matches.len(), 50);
+        for _ in 0..60 {
+            app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        }
+        assert_eq!(
+            app.fuzzy_finder_selected,
+            app.fuzzy_finder_matches.len() - 1
+        );
+        let selected_name = app.fuzzy_finder_paths
+            [app.fuzzy_finder_matches[app.fuzzy_finder_selected]]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let first_name = app.fuzzy_finder_paths[app.fuzzy_finder_matches[0]]
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        app.files.clear();
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            text.contains(&selected_name),
+            "selected match {} must be visible: {}",
+            selected_name,
+            text
+        );
+        assert!(
+            !text.contains(&first_name),
+            "first match {} should scroll away: {}",
+            first_name,
+            text
+        );
+    }
+
+    #[test]
+    fn bookmarks_list_scrolls_to_selection() {
+        use ratatui::backend::TestBackend;
+
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(tmp.path());
+        app.config.bookmarks = (0..40)
+            .map(|i| format!("/bookmark/entry_{:02}", i))
+            .collect();
+        app.handle_key(KeyCode::Char('B'), KeyModifiers::NONE);
+        for _ in 0..30 {
+            app.handle_key(KeyCode::Down, KeyModifiers::NONE);
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            text.contains("entry_30"),
+            "selected bookmark must be visible: {}",
+            text
+        );
+        assert!(
+            !text.contains("entry_00"),
+            "top bookmark should scroll away"
+        );
+    }
+
+    #[test]
+    fn file_viewer_scroll_stays_bounded_and_bottom_shows_page() {
+        use ratatui::backend::TestBackend;
+
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(tmp.path());
+        app.file_viewer_content = (0..50)
+            .map(|i| (format!("line_{:02}", i), Style::default()))
+            .collect();
+        app.file_viewer_title = "test.txt".to_string();
+        app.mode = Mode::FileViewer;
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+
+        app.handle_key(KeyCode::Char('G'), KeyModifiers::NONE);
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(text.contains("line_49"), "last line visible: {}", text);
+        assert!(
+            text.contains("line_48"),
+            "bottom view should include context above last line: {}",
+            text
+        );
+
+        for _ in 0..100 {
+            app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
+        }
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            text.contains("line_49"),
+            "scrolling past bottom must not blank viewer: {}",
+            text
+        );
+    }
+
+    #[test]
+    fn file_viewer_ctrl_d_scrolls_half_viewer_page() {
+        use ratatui::backend::TestBackend;
+
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(tmp.path());
+        app.file_viewer_content = (0..200)
+            .map(|i| (format!("line_{:03}", i), Style::default()))
+            .collect();
+        app.file_viewer_title = "test.txt".to_string();
+        app.mode = Mode::FileViewer;
+        let mut terminal = Terminal::new(TestBackend::new(80, 40)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+
+        let viewer_area = centered_rect(90, 85, Rect::new(0, 0, 80, 40));
+        let expected_half = (viewer_area.height.saturating_sub(2) as usize / 2).max(1);
+        app.handle_key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(app.file_viewer_scroll, expected_half);
+        app.handle_key(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(app.file_viewer_scroll, 0);
+    }
+
+    #[test]
+    fn shell_output_scroll_clamps_to_last_page() {
+        use ratatui::backend::TestBackend;
+
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(tmp.path());
+        let output = (0..50)
+            .map(|i| format!("out_line_{:02}", i))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.mode = Mode::ShellOutput(output);
+        for _ in 0..200 {
+            app.handle_key(KeyCode::Char('j'), KeyModifiers::NONE);
+        }
+
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            text.contains("out_line_49"),
+            "last shell line must stay visible: {}",
+            text
+        );
+    }
+
+    #[test]
+    fn fuzzy_finder_jump_selects_target_hidden_by_filter_or_hidden_flag() {
+        let root = TempDir::new().unwrap();
+        let sub_a = root.path().join("sub_a");
+        let sub_b = root.path().join("sub_b");
+        fs::create_dir(&sub_a).unwrap();
+        fs::create_dir(&sub_b).unwrap();
+        fs::write(sub_a.join("other.rs"), b"").unwrap();
+        fs::write(sub_a.join("notes.txt"), b"").unwrap();
+        fs::write(sub_b.join("aaa.txt"), b"").unwrap();
+        fs::write(sub_b.join(".secret"), b"").unwrap();
+
+        let mut app = test_app(root.path());
+        app.filter_ext = Some("rs".to_string());
+        app.refresh();
+        app.open_fuzzy_finder();
+        let rel_a = Path::new("sub_a").join("notes.txt");
+        let match_pos = app
+            .fuzzy_finder_matches
+            .iter()
+            .position(|&idx| app.fuzzy_finder_paths[idx].ends_with(&rel_a))
+            .expect("notes.txt in fuzzy matches");
+        app.fuzzy_finder_selected = match_pos;
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            fs::canonicalize(&app.current_dir).unwrap(),
+            fs::canonicalize(&sub_a).unwrap()
+        );
+        assert_eq!(app.selected_name().map(|s| s.as_str()), Some("notes.txt"));
+
+        app.current_dir = root.path().to_path_buf();
+        app.show_hidden = false;
+        app.filter_ext = None;
+        app.refresh();
+        app.open_fuzzy_finder();
+        let rel_b = Path::new("sub_b").join(".secret");
+        let match_pos = app
+            .fuzzy_finder_matches
+            .iter()
+            .position(|&idx| app.fuzzy_finder_paths[idx].ends_with(&rel_b))
+            .expect(".secret in fuzzy matches");
+        app.fuzzy_finder_selected = match_pos;
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(
+            fs::canonicalize(&app.current_dir).unwrap(),
+            fs::canonicalize(&sub_b).unwrap()
+        );
+        assert_eq!(app.selected_name().map(|s| s.as_str()), Some(".secret"));
+    }
+
+    #[test]
+    fn fuzzy_finder_jump_on_deleted_path_stays_put() {
+        let root = TempDir::new().unwrap();
+        let sub = root.path().join("sub");
+        fs::create_dir(&sub).unwrap();
+        let target = sub.join("gone.txt");
+        fs::write(&target, b"").unwrap();
+        fs::write(sub.join("other.txt"), b"").unwrap();
+
+        let mut app = test_app(root.path());
+        app.open_fuzzy_finder();
+        let idx = app
+            .fuzzy_finder_paths
+            .iter()
+            .position(|p| p == &target)
+            .expect("target in fuzzy paths");
+        app.fuzzy_finder_matches = vec![idx];
+        app.fuzzy_finder_selected = 0;
+        fs::remove_file(&target).unwrap();
+
+        app.handle_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.current_dir, root.path());
+        assert!(
+            !status_text(&app).is_empty(),
+            "missing target should set status"
+        );
+    }
+
+    #[test]
+    fn text_inputs_ignore_ctrl_and_alt_characters() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(tmp.path().join("a.txt"), b"").unwrap();
+        let mut app = test_app(tmp.path());
+
+        app.handle_key(KeyCode::Char('/'), KeyModifiers::NONE);
+        assert!(matches!(app.mode, Mode::Search));
+        app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        app.handle_key(KeyCode::Char('x'), KeyModifiers::ALT);
+        assert_eq!(app.search_query, "");
+        app.handle_key(KeyCode::Char('A'), KeyModifiers::SHIFT);
+        assert_eq!(app.search_query, "A");
+
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('r'), KeyModifiers::NONE);
+        assert!(matches!(app.mode, Mode::Rename(_)));
+        app.rename_input.clear();
+        app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert_eq!(app.rename_input, "");
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        app.handle_key(KeyCode::Char(':'), KeyModifiers::NONE);
+        app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        if let Mode::Command(input) = &app.mode {
+            assert!(input.is_empty());
+        } else {
+            panic!("expected Command mode");
+        }
+    }
+
+    #[test]
+    fn normal_mode_modifier_guards_top_binding_and_rename_key_return() {
+        let tmp = TempDir::new().unwrap();
+        for i in 0..20 {
+            fs::write(tmp.path().join(format!("f_{:02}.txt", i)), b"").unwrap();
+        }
+        let mut app = test_app(tmp.path());
+        app.list_height = 10;
+
+        app.handle_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.clipboard.is_empty(), "Ctrl+C must not trigger copy");
+
+        app.handle_key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(app.selected, 5, "Ctrl+D half-page scroll must still work");
+
+        app.config.keys.top = Some("t".to_string());
+        app.handle_key(KeyCode::Char('t'), KeyModifiers::NONE);
+        assert_eq!(app.selected, 0, "configured top key must go to top");
+
+        app.config.keys.rename = Some("R".to_string());
+        app.handle_key(KeyCode::Char('R'), KeyModifiers::SHIFT);
+        assert!(
+            matches!(app.mode, Mode::Rename(_)),
+            "configured rename key 'R' must not fall through to BatchRename"
+        );
     }
 
     #[test]
