@@ -236,11 +236,15 @@ status = "rgb(255,255,0)"
     themes
 }
 
+fn toml_string(value: &str) -> String {
+    toml::Value::String(value.to_string()).to_string()
+}
+
 impl Config {
     /// Serialize the config to a TOML string with helpful comments.
     pub fn to_toml(&self) -> String {
         let theme_line = match &self.active_theme {
-            Some(t) => format!("active_theme = \"{}\"\n", t),
+            Some(t) => format!("active_theme = {}\n", toml_string(t)),
             None => "# active_theme = \"synthwave-84\"\n".to_string(),
         };
         let bookmarks_toml = if self.bookmarks.is_empty() {
@@ -249,7 +253,7 @@ impl Config {
             let entries: Vec<String> = self
                 .bookmarks
                 .iter()
-                .map(|b| format!("    \"{}\"", b))
+                .map(|b| format!("    {}", toml_string(b)))
                 .collect();
             format!("bookmarks = [\n{}\n]\n", entries.join(",\n"))
         };
@@ -264,14 +268,14 @@ impl Config {
              # Saved directory bookmarks for quick jumping\n\
              {}\n\
              [colors]\n\
-             background = \"{}\"\n\
-             foreground = \"{}\"\n\
-             highlight_bg = \"{}\"\n\
-             highlight_fg = \"{}\"\n\
-             directory = \"{}\"\n\
-             file = \"{}\"\n\
-             border = \"{}\"\n\
-             status = \"{}\"\n\n\
+             background = {}\n\
+             foreground = {}\n\
+             highlight_bg = {}\n\
+             highlight_fg = {}\n\
+             directory = {}\n\
+             file = {}\n\
+             border = {}\n\
+             status = {}\n\n\
              # Optional keybinding overrides.\n\
              # Use a single character or special name: enter, esc, backspace.\n\
              [keys]\n\
@@ -293,14 +297,14 @@ impl Config {
              # cancel = \"n\"\n",
             theme_line,
             bookmarks_toml,
-            self.colors.background,
-            self.colors.foreground,
-            self.colors.highlight_bg,
-            self.colors.highlight_fg,
-            self.colors.directory,
-            self.colors.file,
-            self.colors.border,
-            self.colors.status,
+            toml_string(&self.colors.background),
+            toml_string(&self.colors.foreground),
+            toml_string(&self.colors.highlight_bg),
+            toml_string(&self.colors.highlight_fg),
+            toml_string(&self.colors.directory),
+            toml_string(&self.colors.file),
+            toml_string(&self.colors.border),
+            toml_string(&self.colors.status),
         )
     }
 }
@@ -448,6 +452,24 @@ status = "rgb(255,255,0)"
         assert_eq!(parsed.colors.directory, "light_cyan");
         assert_eq!(parsed.active_theme.as_deref(), Some("amber-crt"));
         assert_eq!(parsed.bookmarks, vec!["/home/x"]);
+    }
+
+    #[test]
+    fn to_toml_round_trips_strings_requiring_escapes() {
+        let mut cfg = Config {
+            active_theme: Some("night \"owl\"".to_string()),
+            bookmarks: vec![
+                r"C:\Users\name\projects".to_string(),
+                "line\nbreak".to_string(),
+            ],
+            ..Default::default()
+        };
+        cfg.colors.status = "yellow\"theme".to_string();
+
+        let parsed: Config = toml::from_str(&cfg.to_toml()).unwrap();
+        assert_eq!(parsed.active_theme, cfg.active_theme);
+        assert_eq!(parsed.bookmarks, cfg.bookmarks);
+        assert_eq!(parsed.colors.status, cfg.colors.status);
     }
 
     #[test]
