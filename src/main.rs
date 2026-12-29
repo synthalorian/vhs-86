@@ -108,6 +108,7 @@ struct App {
     theme_set: ThemeSet,
     config_rx: Option<mpsc::Receiver<()>>,
     config_last_modified: Option<SystemTime>,
+    should_quit: bool,
 }
 
 impl App {
@@ -153,6 +154,7 @@ impl App {
             theme_set,
             config_rx,
             config_last_modified: None,
+            should_quit: false,
         };
         app.clamp_selection();
         app
@@ -713,7 +715,8 @@ impl App {
         if matches!(code, KeyCode::Char('q') | KeyCode::Esc)
             || config::key_matches(&cfg.keys.quit, key)
         {
-            std::process::exit(0);
+            self.should_quit = true;
+            return;
         }
 
         // Navigation
@@ -1036,7 +1039,7 @@ impl App {
         }
 
         match parts[0] {
-            "quit" | "q" => std::process::exit(0),
+            "quit" | "q" => self.should_quit = true,
             "reload" | "r" => {
                 self.refresh();
                 self.set_status("Directory reloaded".to_string());
@@ -1775,9 +1778,27 @@ fn setup_config_watcher() -> Option<mpsc::Receiver<()>> {
     Some(rx)
 }
 
-fn main() -> io::Result<()> {
-    let mut terminal = setup_terminal()?;
+fn run_app(
+    app: &mut App,
+    mut draw: impl FnMut(&mut App) -> io::Result<()>,
+    mut read_event: impl FnMut() -> io::Result<Event>,
+) -> io::Result<()> {
+    while !app.should_quit {
+        app.clear_status_if_expired();
+        app.check_config_reload();
+        app.update_image_preview();
+        draw(app)?;
 
+        if let Event::Key(key) = read_event()?
+            && key.kind == KeyEventKind::Press
+        {
+            app.handle_key(key.code, key.modifiers);
+        }
+    }
+    Ok(())
+}
+
+fn main() -> io::Result<()> {
     let initial_dir = std::env::args()
         .nth(1)
         .map(PathBuf::from)
@@ -1785,32 +1806,45 @@ fn main() -> io::Result<()> {
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| PathBuf::from("."));
 
+    let mut terminal = setup_terminal()?;
+    let _guard = TerminalRestoreGuard;
     let config = config::load_config();
     let mut app = App::new(initial_dir, config);
 
-    loop {
-        app.clear_status_if_expired();
-        app.check_config_reload();
-        app.update_image_preview();
+    run_app(
+        &mut app,
+        |app| {
+            terminal.draw(|f| app.draw(f))?;
+            Ok(())
+        },
+        event::read,
+    )
+}
 
-        terminal.draw(|f| app.draw(f))?;
+struct TerminalRestoreGuard;
 
-        if let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            app.handle_key(key.code, key.modifiers);
-        }
+impl Drop for TerminalRestoreGuard {
+    fn drop(&mut self) {
+        let _ = restore_terminal();
     }
 }
 
 fn setup_terminal() -> io::Result<Terminal<CrosstermBackend<io::Stdout>>> {
     enable_raw_mode()?;
     let mut stdout = stdout();
-    stdout.execute(EnterAlternateScreen)?;
-    Terminal::new(CrosstermBackend::new(stdout))
+    if let Err(e) = stdout.execute(EnterAlternateScreen) {
+        let _ = restore_terminal();
+        return Err(e);
+    }
+    match Terminal::new(CrosstermBackend::new(stdout)) {
+        Ok(terminal) => Ok(terminal),
+        Err(e) => {
+            let _ = restore_terminal();
+            Err(e)
+        }
+    }
 }
 
-#[allow(dead_code)]
 fn restore_terminal() -> io::Result<()> {
     disable_raw_mode()?;
     io::stdout().execute(LeaveAlternateScreen)?;
@@ -1825,6 +1859,116 @@ mod tests {
 
     fn names(listing: &[(String, bool)]) -> Vec<&str> {
         listing.iter().map(|(n, _)| n.as_str()).collect()
+    }
+
+    fn test_app(dir: &Path) -> App {
+        App {
+            current_dir: dir.to_path_buf(),
+            files: App::list_files(dir, true, SortBy::Name, None),
+            selected: 0,
+            show_hidden: true,
+            config: Config::default(),
+            mode: Mode::Normal,
+            clipboard: Vec::new(),
+            status_message: None,
+            search_query: String::new(),
+            search_matches: Vec::new(),
+            search_selected: 0,
+            rename_input: String::new(),
+            selected_indices: HashSet::new(),
+            themes: Vec::new(),
+            sort_by: SortBy::Name,
+            filter_ext: None,
+            list_height: 10,
+            g_pending: false,
+            picker: Picker::halfblocks(),
+            image_state: None,
+            last_image_path: None,
+            batch_rename_input: String::new(),
+            file_viewer_content: Vec::new(),
+            file_viewer_scroll: 0,
+            file_viewer_title: String::new(),
+            fuzzy_finder_paths: Vec::new(),
+            fuzzy_finder_matches: Vec::new(),
+            fuzzy_finder_selected: 0,
+            shell_input: String::new(),
+            shell_scroll: 0,
+            bookmark_selected: 0,
+            syntax_set: SyntaxSet::load_defaults_newlines(),
+            theme_set: ThemeSet::load_defaults(),
+            config_rx: None,
+            config_last_modified: None,
+            should_quit: false,
+        }
+    }
+
+    #[test]
+    fn quit_keys_set_should_quit_without_exiting_process() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(tmp.path());
+        app.handle_key(KeyCode::Char('q'), KeyModifiers::NONE);
+        assert!(app.should_quit, "q should request quit, not exit process");
+
+        app.should_quit = false;
+        app.handle_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.should_quit, "Esc in normal mode should request quit");
+
+        app.should_quit = false;
+        app.config.keys.quit = Some("x".to_string());
+        app.handle_key(KeyCode::Char('x'), KeyModifiers::NONE);
+        assert!(app.should_quit, "configured quit key should request quit");
+    }
+
+    #[test]
+    fn quit_commands_set_should_quit_without_exiting_process() {
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(tmp.path());
+        app.execute_command("q");
+        assert!(app.should_quit);
+        app.should_quit = false;
+        app.execute_command("quit");
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn run_app_loop_stops_on_quit_and_propagates_errors() {
+        use crossterm::event::KeyEvent;
+        use std::cell::Cell;
+
+        let tmp = TempDir::new().unwrap();
+        let mut app = test_app(tmp.path());
+        let draws = Cell::new(0);
+        let events = [
+            Event::Key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+            Event::Key(KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE)),
+        ];
+        let mut iter = events.into_iter();
+        run_app(
+            &mut app,
+            |_| {
+                draws.set(draws.get() + 1);
+                Ok(())
+            },
+            || Ok(iter.next().unwrap()),
+        )
+        .unwrap();
+        assert_eq!(
+            draws.get(),
+            2,
+            "loop must stop drawing once quit is requested"
+        );
+
+        app.should_quit = false;
+        let result = run_app(
+            &mut app,
+            |_| Ok(()),
+            || Err(io::Error::other("input failure")),
+        );
+        assert!(
+            result.is_err(),
+            "input errors must propagate to restore terminal"
+        );
     }
 
     #[test]
