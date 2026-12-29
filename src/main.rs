@@ -107,6 +107,7 @@ struct App {
     syntax_set: SyntaxSet,
     theme_set: ThemeSet,
     config_rx: Option<mpsc::Receiver<()>>,
+    _config_watcher: Option<RecommendedWatcher>,
     config_last_modified: Option<SystemTime>,
     should_quit: bool,
     pending_overwrites: VecDeque<(PathBuf, PathBuf, Operation)>,
@@ -119,7 +120,7 @@ impl App {
         let picker = Picker::from_query_stdio().unwrap_or_else(|_| Picker::halfblocks());
         let syntax_set = SyntaxSet::load_defaults_newlines();
         let theme_set = ThemeSet::load_defaults();
-        let config_rx = setup_config_watcher();
+        let (config_watcher, config_rx) = setup_config_watcher();
         let mut app = Self {
             current_dir: initial_dir.clone(),
             files: Self::list_files(&initial_dir, true, SortBy::Name, None),
@@ -155,6 +156,7 @@ impl App {
             syntax_set,
             theme_set,
             config_rx,
+            _config_watcher: config_watcher,
             config_last_modified: None,
             should_quit: false,
             pending_overwrites: VecDeque::new(),
@@ -286,26 +288,38 @@ impl App {
     }
 
     fn check_config_reload(&mut self) {
-        if let Some(ref rx) = self.config_rx
-            && rx.try_recv().is_ok()
-        {
-            std::thread::sleep(Duration::from_millis(100));
-            // Debounce duplicate watcher events: only reload when the
-            // config file's mtime actually changed since the last reload.
-            let mtime = config::config_path()
-                .and_then(|p| std::fs::metadata(p).ok())
-                .and_then(|m| m.modified().ok());
-            if mtime.is_some() && mtime == self.config_last_modified {
-                return;
+        let has_event = match &self.config_rx {
+            Some(rx) => {
+                let mut any = false;
+                while rx.try_recv().is_ok() {
+                    any = true;
+                }
+                any
             }
-            self.config_last_modified = mtime;
-            let new_config = config::load_config();
-            self.config.colors = new_config.colors.clone();
-            self.config.keys = new_config.keys.clone();
-            self.config.active_theme = new_config.active_theme.clone();
-            self.config.bookmarks = new_config.bookmarks.clone();
-            self.set_status("Config reloaded".to_string());
+            None => false,
+        };
+        if !has_event {
+            return;
         }
+        std::thread::sleep(Duration::from_millis(100));
+        // Debounce duplicate watcher events: only reload when the
+        // config file's mtime actually changed since the last reload.
+        let mtime = config::config_path()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .and_then(|m| m.modified().ok());
+        if mtime.is_some() && mtime == self.config_last_modified {
+            return;
+        }
+        self.config_last_modified = mtime;
+        let new_config = config::load_config();
+        self.config.colors = new_config.colors.clone();
+        self.config.keys = new_config.keys.clone();
+        self.config.active_theme = new_config.active_theme.clone();
+        self.config.bookmarks = new_config.bookmarks.clone();
+        if self.bookmark_selected >= self.config.bookmarks.len() {
+            self.bookmark_selected = self.config.bookmarks.len().saturating_sub(1);
+        }
+        self.set_status("Config reloaded".to_string());
     }
 
     fn open_file_viewer(&mut self) {
@@ -319,8 +333,18 @@ impl App {
             self.file_viewer_content.clear();
 
             if files::is_text_file(&path) {
-                match std::fs::read_to_string(&path) {
-                    Ok(content) => {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let read_result = std::fs::File::open(&path).and_then(|file| {
+                    file.take(MAX_VIEWER_BYTES).read_to_end(&mut buf)?;
+                    Ok(())
+                });
+                match read_result {
+                    Ok(()) => {
+                        let truncated = std::fs::metadata(&path)
+                            .map(|m| m.len() > MAX_VIEWER_BYTES)
+                            .unwrap_or(false);
+                        let content = String::from_utf8_lossy(&buf);
                         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
                         let syntax = self
                             .syntax_set
@@ -329,14 +353,14 @@ impl App {
                             .unwrap_or_else(|| self.syntax_set.find_syntax_plain_text());
                         let theme = &self.theme_set.themes["base16-ocean.dark"];
                         let mut highlighter = HighlightLines::new(syntax, theme);
-                        for line in LinesWithEndings::from(&content) {
+                        for line in LinesWithEndings::from(content.as_ref()) {
                             let highlighted = highlighter
                                 .highlight_line(line, &self.syntax_set)
                                 .unwrap_or_default();
                             let mut line_text = String::new();
                             let mut line_style = Style::default();
                             if highlighted.is_empty() {
-                                line_text = line.trim_end_matches('\n').to_string();
+                                line_text = line.trim_end_matches(['\r', '\n']).to_string();
                             } else {
                                 for (style, text) in highlighted {
                                     line_text.push_str(text);
@@ -347,10 +371,15 @@ impl App {
                                     ));
                                 }
                             }
-                            self.file_viewer_content
-                                .push((line_text.trim_end_matches('\n').to_string(), line_style));
+                            self.file_viewer_content.push((
+                                line_text.trim_end_matches(['\r', '\n']).to_string(),
+                                line_style,
+                            ));
                         }
                         self.mode = Mode::FileViewer;
+                        if truncated {
+                            self.set_status("Showing first 1 MiB of file".to_string());
+                        }
                     }
                     Err(e) => self.set_status(files::format_err(e)),
                 }
@@ -1572,11 +1601,9 @@ impl App {
                         )),
                     }
                 } else {
-                    match std::fs::read_to_string(&path) {
-                        Ok(content) => {
-                            Paragraph::new(content.chars().take(2000).collect::<String>())
-                        }
-                        Err(_) => Paragraph::new("Binary file"),
+                    match read_preview_text(&path) {
+                        Some(content) => Paragraph::new(content),
+                        None => Paragraph::new("Binary file"),
                     }
                 }
             } else {
@@ -1868,8 +1895,23 @@ impl App {
     }
 }
 
+const MAX_VIEWER_BYTES: u64 = 1024 * 1024;
+
 fn is_valid_item_name(name: &str) -> bool {
     files::valid_name(name) && name != "." && name != ".."
+}
+
+fn read_preview_text(path: &Path) -> Option<String> {
+    use std::io::Read;
+    const PREVIEW_BYTES: u64 = 8192;
+
+    if !files::is_text_file(path) {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let mut buf = Vec::new();
+    file.take(PREVIEW_BYTES).read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).chars().take(2000).collect())
 }
 
 /// Compute a centered rectangle with the given percent width/height.
@@ -1893,28 +1935,38 @@ fn centered_rect(percent_x: u16, percent_y: u16, r: Rect) -> Rect {
         .split(popup_layout[1])[1]
 }
 
-fn setup_config_watcher() -> Option<mpsc::Receiver<()>> {
+fn is_config_file_event(event: &NotifyEvent, config_file: &Path) -> bool {
+    event.kind.is_modify() && event.paths.iter().any(|p| p == config_file)
+}
+
+fn watch_config_dir(
+    dir: &Path,
+    config_file: PathBuf,
+) -> Option<(RecommendedWatcher, mpsc::Receiver<()>)> {
     let (tx, rx) = mpsc::channel();
+    let mut watcher = RecommendedWatcher::new(
+        move |res: Result<NotifyEvent, notify::Error>| {
+            if let Ok(event) = res
+                && is_config_file_event(&event, &config_file)
+            {
+                let _ = tx.send(());
+            }
+        },
+        NotifyConfig::default(),
+    )
+    .ok()?;
+    watcher.watch(dir, RecursiveMode::NonRecursive).ok()?;
+    Some((watcher, rx))
+}
+
+fn setup_config_watcher() -> (Option<RecommendedWatcher>, Option<mpsc::Receiver<()>>) {
     if let Some(path) = config::config_path()
         && let Some(parent) = path.parent()
+        && let Some((watcher, rx)) = watch_config_dir(parent, path.clone())
     {
-        let parent = parent.to_path_buf();
-        let tx = tx.clone();
-        if let Ok(mut watcher) = RecommendedWatcher::new(
-            move |res: Result<NotifyEvent, notify::Error>| {
-                if let Ok(event) = res
-                    && event.kind.is_modify()
-                {
-                    let _ = tx.send(());
-                }
-            },
-            NotifyConfig::default(),
-        ) {
-            let _ = watcher.watch(&parent, RecursiveMode::NonRecursive);
-            std::mem::forget(watcher);
-        }
+        return (Some(watcher), Some(rx));
     }
-    Some(rx)
+    (None, None)
 }
 
 fn run_app(
@@ -2036,6 +2088,7 @@ mod tests {
             syntax_set: SyntaxSet::load_defaults_newlines(),
             theme_set: ThemeSet::load_defaults(),
             config_rx: None,
+            _config_watcher: None,
             config_last_modified: None,
             should_quit: false,
             pending_overwrites: VecDeque::new(),
@@ -2753,6 +2806,107 @@ mod tests {
             matches!(app.mode, Mode::Rename(_)),
             "configured rename key 'R' must not fall through to BatchRename"
         );
+    }
+
+    #[test]
+    fn preview_shows_text_prefix_without_reading_whole_file_as_utf8() {
+        use ratatui::backend::TestBackend;
+
+        let tmp = TempDir::new().unwrap();
+        let mut bytes = vec![b'a'; 3000];
+        bytes.push(0xff);
+        bytes.extend(std::iter::repeat_n(b'b', 10_000));
+        fs::write(tmp.path().join("big.txt"), bytes).unwrap();
+        let mut app = test_app(tmp.path());
+        app.selected = app
+            .files
+            .iter()
+            .position(|(n, _)| n == "big.txt")
+            .expect("big.txt listed");
+
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let text = buffer_text(terminal.backend().buffer());
+        assert!(
+            !text.contains("Binary file"),
+            "text file should preview even with non-UTF8 bytes after the preview window"
+        );
+        assert!(
+            text.contains(&"a".repeat(40)),
+            "expected text prefix in preview"
+        );
+    }
+
+    #[test]
+    fn file_viewer_caps_large_text_files() {
+        let tmp = TempDir::new().unwrap();
+        let path = tmp.path().join("huge.txt");
+        let mut content = String::from("START_OF_FILE\n");
+        let pad_line = format!("{}\n", "p".repeat(511));
+        while content.len() < 2 * 1024 * 1024 {
+            content.push_str(&pad_line);
+        }
+        content.push_str("END_OF_FILE_SENTINEL\n");
+        fs::write(&path, content).unwrap();
+
+        let mut app = test_app(tmp.path());
+        app.open_file_viewer();
+        assert!(matches!(app.mode, Mode::FileViewer));
+        assert!(app.file_viewer_content[0].0.contains("START_OF_FILE"));
+        assert!(
+            !app.file_viewer_content
+                .iter()
+                .any(|(line, _)| line.contains("END_OF_FILE_SENTINEL")),
+            "viewer must stop reading after the size cap"
+        );
+    }
+
+    #[test]
+    fn file_viewer_strips_crlf_carriage_returns() {
+        let tmp = TempDir::new().unwrap();
+        fs::write(
+            tmp.path().join("crlf.txt"),
+            b"first line\r\nsecond line\r\nthird",
+        )
+        .unwrap();
+        let mut app = test_app(tmp.path());
+        app.open_file_viewer();
+        let lines: Vec<&str> = app
+            .file_viewer_content
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect();
+        assert_eq!(lines, vec!["first line", "second line", "third"]);
+    }
+
+    #[test]
+    fn config_watcher_event_filter_ignores_unrelated_files() {
+        use notify::EventKind;
+        use notify::event::{CreateKind, DataChange, ModifyKind};
+
+        let dir = Path::new("cfgdir");
+        let cfg = dir.join("config.toml");
+        let other = dir.join("other.toml");
+
+        let modify_cfg = NotifyEvent::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+            .add_path(cfg.clone());
+        let modify_other =
+            NotifyEvent::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+                .add_path(other);
+        let create_cfg =
+            NotifyEvent::new(EventKind::Create(CreateKind::File)).add_path(cfg.clone());
+
+        assert!(is_config_file_event(&modify_cfg, &cfg));
+        assert!(!is_config_file_event(&modify_other, &cfg));
+        assert!(!is_config_file_event(&create_cfg, &cfg));
+    }
+
+    #[test]
+    fn watch_config_dir_returns_none_for_missing_directory() {
+        let tmp = TempDir::new().unwrap();
+        let missing = tmp.path().join("missing_dir");
+        let cfg = missing.join("config.toml");
+        assert!(watch_config_dir(&missing, cfg).is_none());
     }
 
     #[test]
